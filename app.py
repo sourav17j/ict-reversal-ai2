@@ -11,7 +11,7 @@ import numpy as np
 import streamlit as st
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 DEFAULT_MODEL = "gemini-3.8-flash"
 
 st.set_page_config(
@@ -158,6 +158,41 @@ def cv_observations(img: Image.Image) -> Dict[str, Any]:
         notes.append("Screenshot resolution/sharpness may limit visual interpretation.")
     return {"quality": quality, "candles": candles, "notes": notes}
 
+def _gemini_error_code(exc: Exception) -> Optional[int]:
+    """Extract an HTTP/API status code from Google GenAI SDK exceptions."""
+    for attr in ("code", "status_code", "http_status"):
+        value = getattr(exc, attr, None)
+        try:
+            if value is not None:
+                return int(value)
+        except (TypeError, ValueError):
+            pass
+    match = re.search(r"\\b(429|500|502|503|504)\\b", str(exc))
+    return int(match.group(1)) if match else None
+
+
+def _generate_with_retry(client: Any, model: str, contents: List[Any], config: Any,
+                         max_attempts: int = 3) -> Any:
+    """Retry transient Gemini overload/server/rate-limit responses only."""
+    retryable_codes = {429, 500, 502, 503, 504}
+    delays = (1.5, 3.0)  # exponential backoff; at most 3 total requests
+
+    for attempt in range(max_attempts):
+        try:
+            return client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=config,
+            )
+        except Exception as exc:
+            code = _gemini_error_code(exc)
+            if code not in retryable_codes or attempt >= max_attempts - 1:
+                raise
+            time.sleep(delays[min(attempt, len(delays) - 1)])
+
+    raise RuntimeError("Gemini did not return a response after retry attempts.")
+
+
 def gemini_analyze(img: Image.Image, symbol: str, timeframe: str, session: str,
                    htf_context: str, cv_data: Dict[str, Any], model: str,
                    htf_img: Optional[Image.Image] = None,
@@ -211,7 +246,8 @@ Rules:
     contents = [prompt, img.convert("RGB")]
     if htf_img is not None:
         contents.extend(["Separate higher-timeframe screenshot (" + htf_timeframe + "):", htf_img.convert("RGB")])
-    response = client.models.generate_content(
+    response = _generate_with_retry(
+        client=client,
         model=model,
         contents=contents,
         config=types.GenerateContentConfig(
@@ -407,6 +443,8 @@ if uploaded:
         quality = cv_data["quality"]
         st.caption(f"Screenshot quality: {quality['readability']} • Sharpness heuristic: {quality['sharpness_score']} • Approx. colored candle columns: {cv_data['candles']['approx_candle_columns']}")
         if st.button("🔍 Analyze ICT reversal", type="primary"):
+            # Never leave an earlier signal/report visible if this new request fails.
+            st.session_state.pop("ict_result", None)
             with st.spinner("Running OpenCV checks and Gemini Vision analysis…"):
                 try:
                     ai_data = gemini_analyze(img, symbol, "M15", session, htf_context, cv_data,
@@ -430,8 +468,10 @@ if uploaded:
                 except Exception as exc:
                     msg = str(exc)
                     low = msg.lower()
-                    if "429" in msg or "resource_exhausted" in low or "quota" in low or "rate" in low:
-                        st.error("Gemini quota/rate limit reached. Wait for the quota window to reset or check your AI Studio Rate Limits. No fallback analysis was generated.")
+                    if "503" in msg or "unavailable" in low or "high demand" in low:
+                        st.error("Gemini is temporarily overloaded (503 UNAVAILABLE). The app retried automatically. Wait briefly and try again. No trading signal was generated.")
+                    elif "429" in msg or "resource_exhausted" in low or "quota" in low or "rate" in low:
+                        st.error("Gemini rate limit/quota response (429). The app made limited retries. If your free-tier quota is exhausted, wait for the quota window to reset or check AI Studio Rate Limits. No trading signal was generated.")
                     elif "403" in msg or "permission" in low or "not available" in low:
                         st.error("Gemini access is unavailable for this key/project/model. Check free-tier eligibility, API enablement, and model access in AI Studio. No fallback analysis was generated.")
                     elif "404" in msg or "not found" in low:
