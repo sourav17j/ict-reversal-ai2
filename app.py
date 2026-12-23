@@ -11,8 +11,9 @@ import numpy as np
 import streamlit as st
 from PIL import Image, ImageDraw, ImageFont
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.1.0"
 DEFAULT_MODEL = "gemini-3.8-flash"
+DEFAULT_FALLBACK_MODELS = ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
 
 st.set_page_config(
     page_title="ICT Reversal AI Detector",
@@ -167,36 +168,57 @@ def _gemini_error_code(exc: Exception) -> Optional[int]:
                 return int(value)
         except (TypeError, ValueError):
             pass
-    match = re.search(r"\\b(429|500|502|503|504)\\b", str(exc))
+    match = re.search(r"\b(404|408|429|500|502|503|504)\b", str(exc))
     return int(match.group(1)) if match else None
 
 
-def _generate_with_retry(client: Any, model: str, contents: List[Any], config: Any,
-                         max_attempts: int = 3) -> Any:
-    """Retry transient Gemini overload/server/rate-limit responses only."""
-    retryable_codes = {429, 500, 502, 503, 504}
-    delays = (1.5, 3.0)  # exponential backoff; at most 3 total requests
+def _parse_model_list(primary_model: str, fallback_models: Optional[List[str]]) -> List[str]:
+    """Return unique model IDs in priority order."""
+    candidates = [primary_model.strip()] if primary_model and primary_model.strip() else []
+    for candidate in (fallback_models or []):
+        candidate = str(candidate).strip()
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+    return candidates
 
-    for attempt in range(max_attempts):
+
+def _generate_with_model_fallback(
+    client: Any, models: List[str], contents: List[Any], config: Any
+) -> Tuple[Any, str, List[str]]:
+    """Try Gemini models in order after the SDK's transient-error retries fail."""
+    attempted: List[str] = []
+    errors: List[str] = []
+    fallback_codes = {404, 408, 429, 500, 502, 503, 504}
+
+    for model_id in models:
+        attempted.append(model_id)
         try:
-            return client.models.generate_content(
-                model=model,
-                contents=contents,
-                config=config,
+            response = client.models.generate_content(
+                model=model_id, contents=contents, config=config
             )
+            if not getattr(response, "text", None):
+                raise RuntimeError(f"Gemini model {model_id} returned an empty response.")
+            return response, model_id, attempted
         except Exception as exc:
             code = _gemini_error_code(exc)
-            if code not in retryable_codes or attempt >= max_attempts - 1:
-                raise
-            time.sleep(delays[min(attempt, len(delays) - 1)])
+            errors.append(
+                f"{model_id}: HTTP/API {code if code is not None else 'unknown'} — {str(exc)[:350]}"
+            )
+            if code not in fallback_codes:
+                raise RuntimeError(
+                    "Gemini request failed with a non-fallback error. " + errors[-1]
+                ) from exc
 
-    raise RuntimeError("Gemini did not return a response after retry attempts.")
-
+    details = "\n".join(errors)
+    raise RuntimeError(
+        "All configured Gemini models failed. No trading signal was generated.\n" + details
+    )
 
 def gemini_analyze(img: Image.Image, symbol: str, timeframe: str, session: str,
                    htf_context: str, cv_data: Dict[str, Any], model: str,
                    htf_img: Optional[Image.Image] = None,
-                   htf_timeframe: str = "Not supplied") -> Dict[str, Any]:
+                   htf_timeframe: str = "Not supplied",
+                   fallback_models: Optional[List[str]] = None) -> Dict[str, Any]:
     api_key = None
     try:
         api_key = st.secrets.get("GEMINI_API_KEY", None)
@@ -246,9 +268,13 @@ Rules:
     contents = [prompt, img.convert("RGB")]
     if htf_img is not None:
         contents.extend(["Separate higher-timeframe screenshot (" + htf_timeframe + "):", htf_img.convert("RGB")])
-    response = _generate_with_retry(
+    model_priority = _parse_model_list(
+        model,
+        fallback_models if fallback_models is not None else DEFAULT_FALLBACK_MODELS,
+    )
+    response, model_used, attempted_models = _generate_with_model_fallback(
         client=client,
-        model=model,
+        models=model_priority,
         contents=contents,
         config=types.GenerateContentConfig(
             temperature=0.1,
@@ -266,6 +292,8 @@ Rules:
         data = json.loads(match.group(0))
     if not isinstance(data, dict):
         raise RuntimeError("Gemini response was not a JSON object.")
+    data["_model_used"] = model_used
+    data["_models_attempted"] = attempted_models
     return data
 
 def obj(d: Dict[str, Any], key: str) -> Dict[str, Any]:
@@ -338,7 +366,8 @@ def clean_report(ai: Dict[str, Any], cv_data: Dict[str, Any], metadata: Dict[str
         "symbol": symbol,
         "timeframe": "M15",
         "session": session,
-        "model": model,
+        "model": ai.get("_model_used", model),
+        "models_attempted": ai.get("_models_attempted", [model]),
         "provider": "Google Gemini Developer API",
         "decision": decision,
         "mandatory_gate_blockers": blockers,
@@ -393,9 +422,24 @@ with st.expander("How the detector decides", expanded=False):
 
 with st.sidebar:
     st.header("Configuration")
-    model = st.text_input("Gemini model ID", value=os.environ.get("GEMINI_MODEL", DEFAULT_MODEL),
-                          help="Must be an image-capable model enabled for your API project. No automatic paid-model fallback.")
-    st.caption("Model access and free quota depend on your Google AI Studio project. Check its Rate Limits page.")
+    model = st.text_input(
+        "Primary Gemini model ID",
+        value=os.environ.get("GEMINI_MODEL", DEFAULT_MODEL),
+        help="Must be an image-capable model enabled for your Google AI Studio project.",
+    )
+    fallback_default = os.environ.get(
+        "GEMINI_FALLBACK_MODELS", ",".join(DEFAULT_FALLBACK_MODELS)
+    )
+    fallback_text = st.text_input(
+        "Backup Gemini model IDs",
+        value=fallback_default,
+        help="Tried in order if the primary model is overloaded, quota-limited, or unavailable. Gemini models only.",
+    )
+    fallback_models = [item.strip() for item in fallback_text.split(",") if item.strip()]
+    st.caption(
+        "Fallback order: primary, then backups. Free quota and model access depend on your Google AI Studio project; "
+        "a backup is not guaranteed to be enabled or have free quota for your key."
+    )
 
 col1, col2 = st.columns([1, 1])
 with col1:
@@ -448,7 +492,8 @@ if uploaded:
             with st.spinner("Running OpenCV checks and Gemini Vision analysis…"):
                 try:
                     ai_data = gemini_analyze(img, symbol, "M15", session, htf_context, cv_data,
-                                             model.strip(), htf_img=htf_img, htf_timeframe=htf_tf)
+                                             model.strip(), htf_img=htf_img, htf_timeframe=htf_tf,
+                                             fallback_models=fallback_models)
                     # Hard gate: HTF sponsorship cannot pass without a separate uploaded HTF chart.
                     if htf_img is None:
                         ai_data.setdefault("htf_sponsorship", {})
@@ -458,6 +503,11 @@ if uploaded:
                             "Text context is not independent visual proof."
                         )
                     decision, blockers = confirmed_decision(ai_data)
+                    used_model = ai_data.get("_model_used", model.strip())
+                    if used_model != model.strip():
+                        st.info(f"Primary model was unavailable. Analysis completed using backup model: {used_model}")
+                    else:
+                        st.success(f"Analysis completed using: {used_model}")
                     report = clean_report(ai_data, cv_data, quality, symbol, session, model.strip())
                     annotated = annotate_chart(img, cv_data, ai_data)
                     st.session_state["ict_result"] = {
@@ -475,7 +525,9 @@ if uploaded:
                     elif "403" in msg or "permission" in low or "not available" in low:
                         st.error("Gemini access is unavailable for this key/project/model. Check free-tier eligibility, API enablement, and model access in AI Studio. No fallback analysis was generated.")
                     elif "404" in msg or "not found" in low:
-                        st.error("The configured model was not found or is unavailable to this project. Change the model ID to a currently supported image-capable model. No fallback was attempted.")
+                        st.error(f"Configured Gemini models were not found or are unavailable to this project. Check model IDs and project access. Details: {msg}")
+                    elif "all configured gemini models failed" in low:
+                        st.error("All configured Gemini models are currently unavailable or quota-limited. No trading signal was generated. Wait for recovery or verify model access. Details: " + msg)
                     else:
                         st.error(f"Analysis failed: {msg}")
                     st.stop()
